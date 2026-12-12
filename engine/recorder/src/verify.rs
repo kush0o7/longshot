@@ -9,7 +9,9 @@
 //!     `price_change` arrived before its asset's book
 //!   * no run ended while disconnected, and the capture is not empty
 
-use longshot_common::replay::{self, Analysis, Capture};
+use longshot_common::meta::{self, RunMeta};
+use longshot_common::replay::{self, Analysis, Capture, RunId};
+use std::collections::HashSet;
 use std::fmt::Write;
 use std::path::Path;
 use std::time::Duration;
@@ -17,15 +19,23 @@ use std::time::Duration;
 pub struct Verdict {
     pub ok: bool,
     pub problems: Vec<String>,
+    /// Worth knowing, but they do not fail the run.
+    pub warnings: Vec<String>,
     pub report: String,
 }
 
 pub fn verify_path(path: &Path, gap_threshold: Duration) -> Verdict {
     match replay::load(path) {
-        Ok(cap) => evaluate(&cap, gap_threshold),
+        Ok(cap) => {
+            let dir = if path.is_dir() { path } else { path.parent().unwrap_or(Path::new(".")) };
+            let metas = meta::load_dir(dir);
+            let mut v = evaluate(&cap, gap_threshold);
+            v.warnings = missing_meta_warnings(&cap, &metas);
+            v
+        }
         Err(e) => {
             let problems = vec![format!("capture is unreadable: {e}")];
-            Verdict { ok: false, report: format!("{}\n", problems[0]), problems }
+            Verdict { ok: false, report: format!("{}\n", problems[0]), problems, warnings: vec![] }
         }
     }
 }
@@ -33,7 +43,25 @@ pub fn verify_path(path: &Path, gap_threshold: Duration) -> Verdict {
 pub fn evaluate(cap: &Capture, gap_threshold: Duration) -> Verdict {
     let a = replay::analyze(cap, gap_threshold.as_nanos() as u64);
     let problems = problems(cap, &a, gap_threshold);
-    Verdict { ok: problems.is_empty(), report: render(cap, &a, gap_threshold), problems }
+    Verdict { ok: problems.is_empty(), report: render(cap, &a, gap_threshold), problems, warnings: vec![] }
+}
+
+/// One warning per run in the capture that has no label file next to it.
+fn missing_meta_warnings(cap: &Capture, metas: &[RunMeta]) -> Vec<String> {
+    let known: HashSet<RunId> = metas.iter().map(RunMeta::run_id).collect();
+    let mut runs: Vec<RunId> = cap.records.iter().map(|(id, _)| *id).collect();
+    runs.sort();
+    runs.dedup();
+    runs.into_iter()
+        .filter(|r| !known.contains(r))
+        .map(|r| {
+            format!(
+                "no metadata file for run pid {} (expected {}); tokens in this run cannot be labelled with market questions",
+                r.pid,
+                meta::file_name(r)
+            )
+        })
+        .collect()
 }
 
 fn problems(cap: &Capture, a: &Analysis, gap: Duration) -> Vec<String> {

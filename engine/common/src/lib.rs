@@ -3,6 +3,7 @@
 
 pub mod backoff;
 pub mod clock;
+pub mod meta;
 pub mod record;
 pub mod replay;
 pub mod stats;

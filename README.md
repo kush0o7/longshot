@@ -67,6 +67,19 @@ Runs are identified by `(pid, wall_ns_at_mono0)` from the file header, so hourly
 3. 0 drops, 0 write errors, 0 out of order.
 4. `RESULT: OK`.
 
+### Status of the acceptance runs
+
+- **Wifi-toggle run: passed** (Level 1 won): 4 connection events (1 watchdog + 3 DNS connect failures), one explained silence of 44.9 s, 200/200 fresh snapshots on both connections, 0 drops, 0 write errors.
+- **10-minute endurance run (no wifi toggle): still outstanding.** It will be done later; until then the long-run behaviour (hour rotation, memory, sustained throughput) is only covered by tests and 25-35 s smoke runs.
+
+### Old captures
+
+Captures written by an older recorder version (before `subscribed` stored the asset list) fail `verify` on purpose. Move them aside (move, not delete; `data_old/` is gitignored):
+
+```sh
+mkdir -p data_old && mv data/polymarket_* data_old/
+```
+
 ## Capture format
 
 `data/polymarket_YYYYMMDD_HH.ndjson` (UTC hour). One JSON object per line. The first line of every file is a header:
@@ -87,6 +100,38 @@ Runs are identified by `(pid, wall_ns_at_mono0)` from the file header, so hourly
 
 Payloads are never parsed during capture. Note that the venue's opening snapshot arrives as a JSON **array** of books, while its later frames are single objects; any parser must accept both.
 
+## Level 2: order books
+
+The book is exact bookkeeping, not prediction. It replays the capture and keeps one book per outcome token.
+
+```sh
+cd engine
+# 1. grade the book against the venue's own statements (exit 0 = nothing unexplained)
+cargo run --release -p longshot-recorder -- answer-key ../data
+# 2. look at one market (token id, or any part of the question; needs the polymarket_meta_*.json next to the capture)
+cargo run --release -p longshot-recorder -- book ../data --asset "Will Gamba" --depth 5
+# 3. book-only micro-benchmark (read the BOOK ONLY banner before quoting any number)
+cargo run --release -p longshot-book --example bench_book -- ../data
+# 4. parser race set-up (only the serde_json reference is entered so far)
+cargo run --release -p longshot-book --example parser_race -- ../data
+```
+
+**Run labels.** Every `record` run writes `polymarket_meta_<wall_ns_at_mono0>_<pid>.json` next to the capture: question, condition id, outcome name, end date, tick size, active/closed per token, plus the raw Gamma pages byte-for-byte. `verify` warns (does not fail) when a run has no label file.
+
+**Book design** (`engine/book`, no I/O and no locks):
+
+- Index = `price / tick - 1` into a fixed array per side (99 slots for 0.01 ticks, 999 for 0.001, up to 9,999 for 0.0001). A `u64` bitmap marks non-empty levels; when the best level empties, the next best comes from `leading_zeros` / `trailing_zeros`.
+- Prices are integers in units of 0.0001; sizes are integers in units of 0.000001 share (the venue's own precision; the largest real size seen, 3.1e7 shares, uses 3.1e13 of u64's 1.8e19). Decimal strings are parsed exactly; a value that would need rounding is refused, never rounded.
+- Asset ids (77 digits) are interned to small integers once at subscribe time. Updates allocate nothing. A tick change allocates (rare, structural).
+- `price_change` size is the NEW TOTAL at that level (0 removes it), not a delta. `BUY` updates bids, `SELL` asks.
+- The book never depends on input order. (The real venue sends bids low-to-high and asks high-to-low, so the best price is last in each list; a test proves this on a real 200-book snapshot.)
+- Safety rules, each with a test: off-grid or out-of-range price -> rejected and counted; `tick_size_change` -> that book is cleared and "not ready" until a fresh snapshot (old levels are never rescaled); after any reconnect every book is not ready until its own snapshot; an update for a not-ready book is counted and not applied; a snapshot containing a refused level leaves the book not ready.
+- A property test checks the fast book against a simple `BTreeMap` book over 900,000 random operations; mutation checks confirmed it catches a wrong best-price rule and a bitmap word-boundary bug.
+
+**What the answer key says about the real capture** (one session, 200 markets, 2 connections, about 46k updates): all 80 mid-stream snapshots matched our book exactly; the venue's `best_bid`/`best_ask` agreed with ours 99.37% of the time at once, and every one of the other 0.63% (288) matched our own book 1 to 3 messages later, within about 1 ms. So the venue's summary fields sometimes run slightly ahead of its own level stream; our levels were right. An empty side is written by the venue as best bid `0` / best ask `1`; the grader counts every time it relied on that (986). No tick-size changes occurred in this capture, so that rule is covered by tests only, not by real data.
+
+**Preview benchmark, BOOK ONLY, NOT END-TO-END** (Apple M1 MacBook Air, macOS 14.5, release build, not pinned, other apps running): median about 5 ns per update, p99 about 7 ns (means over 256-update windows; the clock only resolves 41 ns, so single updates cannot be timed individually). Windows containing snapshots cost more (p50 9 ns, p99 about 650 ns per event). For scale, JSON decode with plain serde_json costs about 0.8 us per frame, roughly 150x the book. That gap is Level 3's target.
+
 ## Design notes
 
 - **Two tasks, one bounded channel.** The network task never waits on the disk. If the queue is full the record is dropped and counted (and shows as a `seq` hole). Memory use is bounded by `--channel-capacity`.
@@ -100,9 +145,10 @@ Payloads are never parsed during capture. Note that the venue's opening snapshot
 ## Layout
 
 ```
-engine/common     record format, clocks, backoff, stats, replay reader/analysis
+engine/common     record format, clocks, backoff, stats, run metadata, replay reader/analysis
 engine/feed       Polymarket session, market discovery, bounded-channel sink
-engine/recorder   disk writer, reporter, CLI (record / verify)
+engine/book       exact order books, decoder, fair parser-race harness (Level 3 setup)
+engine/recorder   disk writer, reporter, CLI (record / verify / answer-key / book)
 research/         Python (empty)
 data/             captures (gitignored)
 ```

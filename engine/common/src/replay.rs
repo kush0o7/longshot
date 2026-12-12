@@ -193,7 +193,7 @@ impl ConnCoverage {
         let status = if self.aborted() {
             "aborted before any data (next connection took over)".to_string()
         } else if self.subscribed.is_none() {
-            "FAIL: no usable `subscribed` record, cannot verify".to_string()
+            "FAIL: this capture is from an older recorder version (its `subscribed` record has no asset list), so snapshot coverage cannot be checked. Move it to data_old/".to_string()
         } else if self.snapshotted < self.subscribed.unwrap_or(0) {
             "FAIL: missing snapshots".to_string()
         } else if self.price_change_before_snapshot > 0 {

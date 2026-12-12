@@ -30,6 +30,14 @@ pub fn hour_stamp(wall_ns: u64) -> String {
     format!("{y:04}{m:02}{d:02}_{hour:02}")
 }
 
+/// `2026-12-12 09:02:23Z` (UTC, whole seconds).
+pub fn iso_utc(wall_ns: u64) -> String {
+    let secs = wall_ns / 1_000_000_000;
+    let (y, m, d) = civil_from_days((secs / 86_400) as i64);
+    let r = secs % 86_400;
+    format!("{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}Z", r / 3_600, r % 3_600 / 60, r % 60)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -47,6 +55,12 @@ mod tests {
         assert_eq!(hour_stamp(1_797_062_400 * 1_000_000_000), "20261212_08");
         // one nanosecond earlier is the previous hour
         assert_eq!(hour_stamp(1_797_062_400 * 1_000_000_000 - 1), "20261212_07");
+    }
+
+    #[test]
+    fn iso_format() {
+        assert_eq!(iso_utc(0), "1970-01-01 00:00:00Z");
+        assert_eq!(iso_utc(1_797_062_468_047_000_000), "2026-12-12 08:01:08Z");
     }
 
     #[test]

@@ -131,3 +131,42 @@ fn a_run_that_ends_disconnected_fails() {
     assert!(!v.ok);
     assert!(v.problems.iter().any(|p| p.contains("ended while disconnected")), "{:?}", v.problems);
 }
+
+// ---- run labels (metadata) ---------------------------------------------------
+
+#[test]
+fn a_capture_without_a_metadata_file_warns_but_still_passes() {
+    let dir = tempfile::tempdir().unwrap();
+    write_capture(dir.path(), "polymarket_20261212_08.ndjson", &[subscribed(), book()], "");
+    let v = verify_path(dir.path(), GAP);
+    assert!(v.ok, "{:?}", v.problems);
+    assert_eq!(v.warnings.len(), 1, "{:?}", v.warnings);
+    assert!(v.warnings[0].contains("no metadata file for run pid 1"), "{:?}", v.warnings);
+}
+
+#[test]
+fn the_warning_disappears_when_the_matching_metadata_file_exists() {
+    use longshot_common::meta::{self, RunMeta, META_VERSION};
+    let dir = tempfile::tempdir().unwrap();
+    write_capture(dir.path(), "polymarket_20261212_08.ndjson", &[subscribed(), book()], "");
+    // write_capture's header is (wall_ns_at_mono0 = 5, pid = 1)
+    let m = RunMeta {
+        v: META_VERSION,
+        pid: 1,
+        wall_ns_at_mono0: 5,
+        created_wall_ns: 6,
+        source: "gamma".into(),
+        gamma_url: None,
+        tokens: Default::default(),
+        raw_gamma_pages: vec![],
+    };
+    meta::write_atomic(dir.path(), &m).unwrap();
+    let v = verify_path(dir.path(), GAP);
+    assert!(v.ok && v.warnings.is_empty(), "{:?} {:?}", v.problems, v.warnings);
+
+    // a metadata file for some OTHER run does not count
+    std::fs::remove_file(dir.path().join(meta::file_name(m.run_id()))).unwrap();
+    let other = RunMeta { pid: 2, ..m };
+    meta::write_atomic(dir.path(), &other).unwrap();
+    assert_eq!(verify_path(dir.path(), GAP).warnings.len(), 1);
+}

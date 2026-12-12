@@ -3,13 +3,15 @@
 //!   record  [--data-dir DIR] [--top-markets N] [--tokens a,b,c] [--channel-capacity N]
 //!           [--duration-secs S] [--ws-url URL] [--gamma-url URL]
 //!   verify  PATH            check a capture file or directory; exit 0 = OK, 2 = problems
+//!   answer-key PATH         replay through the order books and grade them against the venue's own statements
+//!   book    PATH --asset X [--depth N]   show one market's book (X = token id or part of the question)
 //!
 //! With no subcommand, `record` is assumed.
 
 use anyhow::{bail, Context, Result};
-use longshot_common::{clock::Clock, stats};
+use longshot_common::{clock::Clock, meta::{self, RunMeta, TokenMeta}, stats};
 use longshot_feed::{discovery, polymarket, sink::Sink};
-use longshot_recorder::{report, verify, writer};
+use longshot_recorder::{answer_key, report, verify, viewer, writer};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -61,10 +63,68 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args> {
     Ok(a)
 }
 
+fn meta_for(
+    clock: &Clock,
+    source: &str,
+    gamma_url: Option<String>,
+    tokens: std::collections::BTreeMap<String, TokenMeta>,
+    raw_gamma_pages: Vec<String>,
+) -> RunMeta {
+    RunMeta {
+        v: meta::META_VERSION,
+        pid: std::process::id(),
+        wall_ns_at_mono0: clock.wall_at_origin_ns(),
+        created_wall_ns: 0,
+        source: source.to_string(),
+        gamma_url,
+        tokens,
+        raw_gamma_pages,
+    }
+}
+
+fn load_cap(path: &str) -> Result<longshot_common::replay::Capture> {
+    longshot_common::replay::load(std::path::Path::new(path)).with_context(|| format!("reading {path}"))
+}
+
+fn answer_key_cmd(path: &str) -> Result<i32> {
+    let g = answer_key::grade(&load_cap(path)?);
+    print!("{}", g.text);
+    Ok(if g.report.mismatches() == 0 { 0 } else { 2 })
+}
+
+fn book_cmd(mut it: impl Iterator<Item = String>) -> Result<i32> {
+    let path = it.next().context("usage: longshot-recorder book PATH --asset <token id or question text> [--depth N]")?;
+    let (mut asset, mut depth) = (None, 5usize);
+    while let Some(flag) = it.next() {
+        match flag.as_str() {
+            "--asset" => asset = it.next(),
+            "--depth" => depth = it.next().context("--depth needs a value")?.parse().context("--depth")?,
+            other => bail!("unknown argument {other}"),
+        }
+    }
+    let asset = asset.context("--asset is required")?;
+    let p = std::path::Path::new(&path);
+    let dir = if p.is_dir() { p } else { p.parent().unwrap_or(std::path::Path::new(".")) };
+    let metas = longshot_common::meta::load_dir(dir);
+    match viewer::render(&load_cap(&path)?, &metas, &asset, depth) {
+        Ok(text) => {
+            print!("{text}");
+            Ok(0)
+        }
+        Err(msg) => {
+            eprintln!("{msg}");
+            Ok(1)
+        }
+    }
+}
+
 /// Print a verdict and return the process exit code (0 ok, 2 problems).
 fn verify(path: &str) -> i32 {
     let v = verify::verify_path(std::path::Path::new(path), GAP_THRESHOLD);
     print!("{}", v.report);
+    for w in &v.warnings {
+        println!("WARNING: {w}");
+    }
     finish(&v.problems)
 }
 
@@ -82,13 +142,25 @@ fn finish(problems: &[String]) -> i32 {
 }
 
 async fn record(a: Args) -> Result<i32> {
-    let assets = match a.tokens {
-        Some(t) if !t.is_empty() => t,
-        _ => discovery::top_token_ids(&a.gamma_url, a.top_markets).await.context("market discovery")?,
+    // The clock starts first: its wall-clock origin names this run on disk
+    // (capture headers and the metadata file both carry it).
+    let clock = Clock::new();
+    let (assets, mut run_meta) = match a.tokens {
+        Some(t) if !t.is_empty() => {
+            let m = meta_for(&clock, "cli-tokens", None, t.iter().map(|id| (id.clone(), TokenMeta::default())).collect(), vec![]);
+            (t, m)
+        }
+        _ => {
+            let d = discovery::discover(&a.gamma_url, a.top_markets).await.context("market discovery")?;
+            let m = meta_for(&clock, "gamma", Some(a.gamma_url.clone()), d.labels, d.raw_pages);
+            (d.tokens, m)
+        }
     };
+    run_meta.created_wall_ns = longshot_common::clock::wall_now_ns();
+    let meta_path = meta::write_atomic(&a.data_dir, &run_meta).context("writing run metadata")?;
+    info!(file = %meta_path.display(), tokens = run_meta.tokens.len(), "saved run metadata");
     info!(tokens = assets.len(), dir = %a.data_dir.display(), "starting capture");
 
-    let clock = Clock::new();
     let started = Instant::now();
     let stats = Arc::new(stats::Stats::default());
     let (tx, rx) = mpsc::channel(a.capacity);
@@ -154,6 +226,14 @@ async fn main() -> Result<()> {
             args.next();
             let path = args.next().context("usage: longshot-recorder verify PATH")?;
             verify(&path)
+        }
+        Some("answer-key") => {
+            args.next();
+            answer_key_cmd(&args.next().context("usage: longshot-recorder answer-key PATH")?)?
+        }
+        Some("book") => {
+            args.next();
+            book_cmd(args)?
         }
         Some("record") => {
             args.next();
