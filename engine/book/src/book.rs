@@ -22,9 +22,10 @@ pub enum Side {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     Applied,
-    /// Price is not a whole number of ticks. Never rounded; counted.
+    /// Price is not a whole number of ticks. Never rounded; counted. The book
+    /// goes dark (not ready) until its next fresh snapshot.
     RejectedOffGrid,
-    /// Price is 0, 1.00 or beyond. Counted.
+    /// Price is 0, 1.00 or beyond. Counted. The book goes dark like above.
     RejectedOutOfRange,
     /// The book has no trustworthy snapshot yet. Counted, not applied.
     RejectedNotReady,
@@ -38,6 +39,10 @@ pub struct Counters {
     pub rejected_off_grid: u64,
     pub rejected_out_of_range: u64,
     pub rejected_not_ready: u64,
+    /// An update whose number/side text we could not convert exactly.
+    pub rejected_bad_value: u64,
+    /// Times a READY book was darkened because an update for it was rejected.
+    pub went_dark: u64,
     pub snapshots: u64,
     /// Snapshots that contained something we refused; the book stays not-ready.
     pub bad_snapshots: u64,
@@ -51,13 +56,15 @@ impl Counters {
         self.rejected_off_grid += o.rejected_off_grid;
         self.rejected_out_of_range += o.rejected_out_of_range;
         self.rejected_not_ready += o.rejected_not_ready;
+        self.rejected_bad_value += o.rejected_bad_value;
+        self.went_dark += o.went_dark;
         self.snapshots += o.snapshots;
         self.bad_snapshots += o.bad_snapshots;
         self.tick_changes += o.tick_changes;
     }
 
     pub fn rejected(&self) -> u64 {
-        self.rejected_off_grid + self.rejected_out_of_range + self.rejected_not_ready
+        self.rejected_off_grid + self.rejected_out_of_range + self.rejected_not_ready + self.rejected_bad_value
     }
 }
 
@@ -314,9 +321,30 @@ impl Book {
 
     // ---- deltas ----------------------------------------------------------
 
+    /// An update for this book arrived that we cannot trust (unparseable text).
+    /// We cannot know what it would have changed, so a ready book goes dark.
+    pub fn reject_bad_value(&mut self) {
+        self.counters.rejected_bad_value += 1;
+        self.darken();
+    }
+
+    /// A silently stale level is worse than a dark book: it can leak into
+    /// research. So a rejected update empties the book and it refuses updates
+    /// until its next fresh snapshot.
+    pub fn darken(&mut self) {
+        if self.ready {
+            self.counters.went_dark += 1;
+        }
+        self.mark_not_ready();
+    }
+
     /// Set the total size at a price level (size 0 removes it). This is the
     /// venue's `price_change` semantics: the size is the NEW TOTAL, not a delta
     /// (verified against the real capture, see the answer-key check).
+    ///
+    /// A rejected price (off the grid, or out of range) is counted and darkens
+    /// the book: the venue believes the level changed, we could not apply it,
+    /// so what we hold may be stale.
     pub fn apply_change(&mut self, side: Side, price: u32, size: u64) -> Outcome {
         if !self.ready {
             self.counters.rejected_not_ready += 1;
@@ -329,6 +357,7 @@ impl Book {
                     Outcome::RejectedOffGrid => self.counters.rejected_off_grid += 1,
                     _ => self.counters.rejected_out_of_range += 1,
                 }
+                self.darken();
                 return o;
             }
         };

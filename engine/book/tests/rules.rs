@@ -107,26 +107,86 @@ fn real_books_use_the_tick_their_snapshot_declares() {
 
 #[test]
 fn off_grid_price_is_rejected_counted_and_never_rounded() {
-    let mut b = ready_book(100); // 0.01 ticks
-    assert_eq!(b.apply_change(Side::Bid, 855, 5), Outcome::RejectedOffGrid); // 0.0855
-    assert_eq!(b.apply_change(Side::Bid, 850, 5), Outcome::RejectedOffGrid); // 0.085 is a 0.001-tick price
-    assert_eq!(b.apply_change(Side::Ask, 1, 5), Outcome::RejectedOffGrid);
-    assert_eq!(levels(&b, Side::Bid), vec![], "nothing was rounded onto 0.08 or 0.09");
-    assert_eq!(b.counters.rejected_off_grid, 3);
-    assert_eq!(b.apply_change(Side::Bid, 800, 5), Outcome::Applied);
-    assert_eq!(levels(&b, Side::Bid), vec![(800, 5)]);
+    for bad in [855u32, 850, 1] {
+        // a ready 0.01-tick book holding a real level
+        let mut b = ready_book(100);
+        b.apply_change(Side::Bid, 800, 5);
+        assert_eq!(b.apply_change(Side::Bid, bad, 5), Outcome::RejectedOffGrid, "{bad}");
+        assert_eq!(b.counters.rejected_off_grid, 1);
+        // nothing was rounded onto a neighbouring level, and the level we DID hold
+        // is gone too (the book is dark): it could be stale.
+        assert_eq!(levels(&b, Side::Bid), vec![], "{bad}");
+        assert!(!b.is_ready());
+    }
 }
 
 #[test]
 fn out_of_range_prices_are_rejected_and_counted() {
-    let mut b = ready_book(10);
     for p in [0u32, 10_000, 10_010, 20_000, u32::MAX - (u32::MAX % 10)] {
+        let mut b = ready_book(10);
         assert_eq!(b.apply_change(Side::Ask, p, 1), Outcome::RejectedOutOfRange, "{p}");
+        assert_eq!(b.counters.rejected_out_of_range, 1, "{p}");
+        assert!(!b.is_ready(), "{p}");
     }
-    assert_eq!(b.counters.rejected_out_of_range, 5);
+    let mut b = ready_book(10);
     assert_eq!(b.apply_change(Side::Ask, 10, 1), Outcome::Applied); // 0.001 is the lowest legal
     assert_eq!(b.apply_change(Side::Ask, 9_990, 1), Outcome::Applied); // 0.999 the highest
     assert_eq!(b.level_count(Side::Ask), 2);
+}
+
+#[test]
+fn a_rejected_update_darkens_the_book_until_its_next_fresh_snapshot() {
+    let mut b = ready_book(100);
+    b.apply_change(Side::Bid, 4_000, 10);
+    b.apply_change(Side::Ask, 6_000, 10);
+    assert!(b.is_ready() && b.best_bid().is_some());
+
+    // The venue sends a price we cannot place on our grid.
+    assert_eq!(b.apply_change(Side::Bid, 4_050, 7), Outcome::RejectedOffGrid);
+    assert!(!b.is_ready(), "a possibly-stale book must not stay readable");
+    assert_eq!((b.best_bid(), b.best_ask()), (None, None), "stale levels are gone, not hidden");
+    assert_eq!((b.counters.rejected_off_grid, b.counters.went_dark), (1, 1));
+
+    // Further updates are refused and counted, and do not bring it back.
+    assert_eq!(b.apply_change(Side::Bid, 4_100, 1), Outcome::RejectedNotReady);
+    assert_eq!(b.counters.rejected_not_ready, 1);
+    assert_eq!(b.counters.went_dark, 1, "an already-dark book is not 'darkened' again");
+    assert!(!b.is_ready());
+
+    // Only a fresh snapshot restores it, with exactly the snapshot's contents.
+    b.begin_snapshot(None);
+    b.snapshot_level(Side::Bid, 3_900, 4);
+    b.finish_snapshot(true);
+    assert!(b.is_ready());
+    assert_eq!(levels(&b, Side::Bid), vec![(3_900, 4)]);
+    assert_eq!(b.apply_change(Side::Bid, 4_000, 2), Outcome::Applied);
+}
+
+#[test]
+fn an_unreadable_update_on_the_wire_darkens_that_book_only() {
+    let mut set = BookSet::new();
+    let (a, b) = (set.intern("A", 100).unwrap(), set.intern("B", 100).unwrap());
+    for asset in ["A", "B"] {
+        let f = format!(r#"{{"event_type":"book","asset_id":"{asset}","bids":[{{"price":"0.40","size":"10"}}],"asks":[]}}"#);
+        set.apply_frame(f.as_bytes());
+    }
+    // unparseable size, unknown side, off-grid price: three different ways to be unreadable
+    for bad in [
+        r#"{"asset_id":"A","price":"0.41","size":"lots","side":"BUY"}"#,
+        r#"{"asset_id":"A","price":"0.41","size":"1","side":"HOLD"}"#,
+    ] {
+        set.apply_frame(br#"{"event_type":"book","asset_id":"A","bids":[{"price":"0.40","size":"10"}],"asks":[]}"#);
+        assert!(set.book(a).is_ready());
+        set.apply_frame(format!(r#"{{"event_type":"price_change","price_changes":[{bad}]}}"#).as_bytes());
+        assert!(!set.book(a).is_ready(), "{bad}");
+        assert!(set.book(b).is_ready(), "the other book is untouched");
+    }
+    assert_eq!(set.book(a).counters.rejected_bad_value, 2);
+    assert_eq!(set.book(a).counters.went_dark, 2);
+    assert_eq!(set.counters.bad_values, 2);
+
+    set.apply_frame(br#"{"event_type":"price_change","price_changes":[{"asset_id":"B","price":"0.405","size":"1","side":"BUY"}]}"#);
+    assert!(!set.book(b).is_ready(), "off-grid through the wire path darkens too");
 }
 
 #[test]

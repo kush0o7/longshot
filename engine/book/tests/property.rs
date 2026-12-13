@@ -54,6 +54,7 @@ impl RefBook {
             return Outcome::RejectedNotReady;
         }
         if let Err(o) = self.legal(p) {
+            self.not_ready(); // a rejected update darkens the book
             return o;
         }
         self.put(s, p, size);

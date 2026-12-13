@@ -19,7 +19,7 @@
 //!  6. DROP IS PART OF THE JOB. The returned `Vec<Msg>` is dropped inside the
 //!     timed region, for everyone.
 
-use crate::decode::{decode, Msg};
+use crate::decode::{decode, is_array_frame, msgs_from_wires, Msg, Wire};
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -42,6 +42,41 @@ impl FrameParser for SerdeTyped {
     fn parse<'a>(&mut self, frame: &'a mut [u8]) -> Result<Vec<Msg<'a>>, String> {
         let f: &'a [u8] = frame;
         decode(f).map_err(|e| e.to_string())
+    }
+}
+
+/// simd-json: parses IN PLACE (destroys its input), so it needs a mutable buffer.
+pub struct SimdJson;
+
+impl FrameParser for SimdJson {
+    fn name(&self) -> String {
+        "simd-json 0.19 (typed, in place)".into()
+    }
+    fn needs_mut_buffer(&self) -> bool {
+        true
+    }
+    fn parse<'a>(&mut self, frame: &'a mut [u8]) -> Result<Vec<Msg<'a>>, String> {
+        let arr = is_array_frame(frame);
+        if arr {
+            let w: Vec<Wire<'a>> = simd_json::serde::from_slice(frame).map_err(|e| e.to_string())?;
+            Ok(msgs_from_wires(w))
+        } else {
+            let w: Wire<'a> = simd_json::serde::from_slice(frame).map_err(|e| e.to_string())?;
+            Ok(vec![Msg::from(w)])
+        }
+    }
+}
+
+/// sonic-rs: reads the buffer without changing it.
+pub struct SonicRs;
+
+impl FrameParser for SonicRs {
+    fn name(&self) -> String {
+        "sonic-rs 0.5 (typed, borrowed)".into()
+    }
+    fn parse<'a>(&mut self, frame: &'a mut [u8]) -> Result<Vec<Msg<'a>>, String> {
+        let f: &'a [u8] = frame;
+        crate::decode::decode_sonic(f).map_err(|e| e.to_string())
     }
 }
 
@@ -100,9 +135,36 @@ pub struct Timing {
     pub frames: usize,
     /// Per-frame ns of the median pass, sorted.
     pub per_frame_ns: Vec<u64>,
+    /// Same numbers in corpus order (frame i = frames[i]), for splitting by message type.
+    pub per_frame_in_order: Vec<u64>,
+}
+
+/// Percentile `q` of the given values (sorted in place).
+pub fn percentile(v: &mut [u64], q: f64) -> u64 {
+    if v.is_empty() {
+        return 0;
+    }
+    v.sort_unstable();
+    v[((v.len() - 1) as f64 * q).round() as usize]
 }
 
 impl Timing {
+    /// Percentile over only the frames where `pick(i)` is true.
+    pub fn pct_where(&self, q: f64, pick: impl Fn(usize) -> bool) -> u64 {
+        let mut v: Vec<u64> = self.per_frame_in_order.iter().enumerate().filter(|(i, _)| pick(*i)).map(|(_, n)| *n).collect();
+        percentile(&mut v, q)
+    }
+    /// Bytes per second over only the frames where `pick(i)` is true (MB/s).
+    pub fn mb_per_s_where(&self, frames: &[Vec<u8>], pick: impl Fn(usize) -> bool) -> f64 {
+        let (mut ns, mut b) = (0u128, 0usize);
+        for (i, t) in self.per_frame_in_order.iter().enumerate() {
+            if pick(i) {
+                ns += *t as u128;
+                b += frames[i].len();
+            }
+        }
+        b as f64 / (ns.max(1) as f64 / 1e9) / 1e6
+    }
     pub fn mb_per_s(&self) -> f64 {
         self.bytes as f64 / (self.median_pass_ns as f64 / 1e9) / 1e6
     }
@@ -154,9 +216,10 @@ pub fn race(contenders: &mut [Box<dyn FrameParser>], frames: &[Vec<u8>], passes:
         .zip(runs)
         .map(|(c, mut r)| {
             r.sort_by_key(|(t, _)| *t);
-            let (median_pass_ns, mut per) = r.swap_remove(r.len() / 2);
+            let (median_pass_ns, per_in_order) = r.swap_remove(r.len() / 2);
+            let mut per = per_in_order.clone();
             per.sort_unstable();
-            Timing { name: c.name(), passes, median_pass_ns, bytes, frames: frames.len(), per_frame_ns: per }
+            Timing { name: c.name(), passes, median_pass_ns, bytes, frames: frames.len(), per_frame_ns: per, per_frame_in_order: per_in_order }
         })
         .collect()
 }

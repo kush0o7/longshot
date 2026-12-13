@@ -6,7 +6,7 @@
 //!
 //!   cargo run --release -p longshot-book --example parser_race -- ../data
 
-use longshot_book::race::{check_against_reference, race, BufferMode, FrameParser, SerdeTyped};
+use longshot_book::race::{check_against_reference, race, BufferMode, FrameParser, SerdeTyped, SimdJson, SonicRs};
 use longshot_common::record::Kind;
 use longshot_common::replay::{self, RunId};
 use std::path::Path;
@@ -30,14 +30,14 @@ fn main() {
     let big = frames.iter().filter(|f| f.first() == Some(&b'[')).count();
     let bytes: usize = frames.iter().map(Vec::len).sum();
 
-    println!("==== PARSER RACE (setup; only the reference is entered) ====");
+    println!("==== PARSER RACE ====");
     println!("machine: {} ({}), macOS {}; release build, single thread", sysctl("machdep.cpu.brand_string"), sysctl("hw.model"), sysctl("kern.osproductversion"));
     println!("corpus : {} real frames, {:.1} MB ({} snapshot arrays, {} single-message frames)", frames.len(), bytes as f64 / 1e6, big, frames.len() - big);
 
     let mut reference = SerdeTyped;
     let mut contenders: Vec<Box<dyn FrameParser>> = vec![Box::new(SerdeTyped)];
-    // contenders.push(Box::new(SimdJson));   // after approval
-    // contenders.push(Box::new(SonicRs));    // after approval
+    contenders.push(Box::new(SimdJson));
+    contenders.push(Box::new(SonicRs));
 
     for c in contenders.iter_mut() {
         match check_against_reference(&mut reference, c.as_mut(), &frames) {
@@ -48,18 +48,28 @@ fn main() {
             }
         }
     }
+    // Which frames are which: a frame is a "snapshot" if it is a JSON array or a book object.
+    let has = |f: &[u8], pat: &[u8]| f.windows(pat.len()).any(|w| w == pat);
+    let is_snap: Vec<bool> = frames.iter().map(|f| f.first() == Some(&b'[') || has(f, b"\"event_type\":\"book\"")).collect();
+    let is_pc: Vec<bool> = frames.iter().map(|f| has(f, b"\"event_type\":\"price_change\"")).collect();
+    println!("classes: {} snapshot frames, {} price_change frames, {} other", is_snap.iter().filter(|x| **x).count(), is_pc.iter().filter(|x| **x).count(), frames.len() - is_snap.iter().filter(|x| **x).count() - is_pc.iter().filter(|x| **x).count());
+
     for mode in [BufferMode::Owned, BufferMode::SharedReadOnly] {
-        println!("\nbuffer mode: {mode:?}  (5 interleaved passes, median pass reported)");
-        for t in race(&mut contenders, &frames, 5, mode) {
-            println!(
-                "  {:<44} {:>7.1} ns/frame avg   p50 {:>6} ns  p99 {:>7} ns  p99.9 {:>8} ns   {:>7.1} MB/s",
-                t.name,
-                t.ns_per_frame(),
-                t.pct(0.5),
-                t.pct(0.99),
-                t.pct(0.999),
-                t.mb_per_s()
-            );
+        println!("\nbuffer mode: {mode:?}  (9 interleaved passes, median pass reported)");
+        let ts = race(&mut contenders, &frames, 9, mode);
+        for (label, pick) in [("ALL frames", None), ("price_change", Some(&is_pc)), ("book snapshot", Some(&is_snap))] {
+            println!("  -- {label}");
+            for t in &ts {
+                let f = |i: usize| pick.is_none_or(|p| p[i]);
+                println!(
+                    "  {:<36} p50 {:>6} ns  p99 {:>7} ns  p99.9 {:>8} ns   {:>7.1} MB/s",
+                    t.name,
+                    t.pct_where(0.5, f),
+                    t.pct_where(0.99, f),
+                    t.pct_where(0.999, f),
+                    t.mb_per_s_where(&frames, f)
+                );
+            }
         }
     }
 }

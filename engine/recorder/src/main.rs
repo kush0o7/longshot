@@ -4,14 +4,16 @@
 //!           [--duration-secs S] [--ws-url URL] [--gamma-url URL]
 //!   verify  PATH            check a capture file or directory; exit 0 = OK, 2 = problems
 //!   answer-key PATH         replay through the order books and grade them against the venue's own statements
-//!   book    PATH --asset X [--depth N]   show one market's book (X = token id or part of the question)
+//!   network PATH            network delay (PING->PONG round trips, venue-clock hint), separate from code speed
+//!   markets PATH            the scoreboard: every market of the latest labelled run, numbered
+//!   book    PATH --asset X [--depth N]   show one market's book (X = short number from `markets`, token id, or part of the question)
 //!
 //! With no subcommand, `record` is assumed.
 
 use anyhow::{bail, Context, Result};
 use longshot_common::{clock::Clock, meta::{self, RunMeta, TokenMeta}, stats};
 use longshot_feed::{discovery, polymarket, sink::Sink};
-use longshot_recorder::{answer_key, report, verify, viewer, writer};
+use longshot_recorder::{answer_key, network, report, verify, viewer, writer};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -84,6 +86,22 @@ fn meta_for(
 
 fn load_cap(path: &str) -> Result<longshot_common::replay::Capture> {
     longshot_common::replay::load(std::path::Path::new(path)).with_context(|| format!("reading {path}"))
+}
+
+fn markets_cmd(path: &str) -> Result<i32> {
+    let p = std::path::Path::new(path);
+    let dir = if p.is_dir() { p } else { p.parent().unwrap_or(std::path::Path::new(".")) };
+    let metas = longshot_common::meta::load_dir(dir);
+    match viewer::markets(&load_cap(path)?, &metas) {
+        Ok(text) => {
+            print!("{text}");
+            Ok(0)
+        }
+        Err(msg) => {
+            eprintln!("{msg}");
+            Ok(1)
+        }
+    }
 }
 
 fn answer_key_cmd(path: &str) -> Result<i32> {
@@ -230,6 +248,15 @@ async fn main() -> Result<()> {
         Some("answer-key") => {
             args.next();
             answer_key_cmd(&args.next().context("usage: longshot-recorder answer-key PATH")?)?
+        }
+        Some("network") => {
+            args.next();
+            print!("{}", network::render(&load_cap(&args.next().context("usage: longshot-recorder network PATH")?)?));
+            0
+        }
+        Some("markets") => {
+            args.next();
+            markets_cmd(&args.next().context("usage: longshot-recorder markets PATH")?)?
         }
         Some("book") => {
             args.next();

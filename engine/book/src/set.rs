@@ -19,6 +19,14 @@ pub struct SetCounters {
     pub bad_values: u64,
     /// An update for an asset we never subscribed to (or never interned).
     pub unknown_asset: u64,
+    /// "A frame naming this asset was dropped upstream" notices applied.
+    pub upstream_drop_notices: u64,
+    /// Frames the allocation-free reader declined (unusual shape) and the reference parser handled.
+    pub fast_fallbacks: u64,
+    /// Frames read by the price_change stencil.
+    pub targeted_hits: u64,
+    /// price_change frames the stencil declined (read by the general reader instead).
+    pub targeted_declined: u64,
 }
 
 pub struct BookSet {
@@ -26,6 +34,9 @@ pub struct BookSet {
     index: HashMap<Box<str>, u32>,
     books: Vec<Book>,
     pub counters: SetCounters,
+    pub(crate) scratch: crate::fast::Scratch,
+    /// Try the price_change stencil first (default true; switchable for benchmarks).
+    pub targeted: bool,
 }
 
 impl Default for BookSet {
@@ -36,7 +47,7 @@ impl Default for BookSet {
 
 impl BookSet {
     pub fn new() -> Self {
-        Self { names: Vec::new(), index: HashMap::new(), books: Vec::new(), counters: SetCounters::default() }
+        Self { names: Vec::new(), index: HashMap::new(), books: Vec::new(), counters: SetCounters::default(), scratch: crate::fast::Scratch::default(), targeted: true }
     }
 
     /// Register an asset (idempotent). Allocates; call at subscribe time, not
@@ -101,6 +112,20 @@ impl BookSet {
             t.add(&b.counters);
         }
         t
+    }
+
+    /// A frame naming this asset was lost upstream: its book may now hold a
+    /// stale level, so it goes dark until its next snapshot. Returns false if
+    /// the asset is unknown.
+    pub fn darken_asset(&mut self, asset: &str) -> bool {
+        self.counters.upstream_drop_notices += 1;
+        match self.id_of(asset) {
+            Some(id) => {
+                self.books[id as usize].darken();
+                true
+            }
+            None => false,
+        }
     }
 
     /// The hot path: one level update on an already-resolved book.

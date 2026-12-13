@@ -240,8 +240,13 @@ where
                 sink.offer(Record { conn_id, seq: sink.next_seq(), mono_ns, wall_ns, kind, binary, payload });
             }
             _ = ping.tick() => {
+                // Stamp BEFORE the send so the PING->PONG round trip is measured from our side
+                // of the wire; the `ping_sent` record lets `network` pair it with the next PONG.
+                let (ping_mono_ns, _) = clock.stamp();
                 match timeout(Duration::from_secs(5), write.send(Message::text("PING"))).await {
-                    Ok(Ok(())) => {}
+                    Ok(Ok(())) => {
+                        sink.ctl(clock, conn_id, "ping_sent", json!({ "sent_mono_ns": ping_mono_ns })).await;
+                    }
                     Ok(Err(e)) => lost!(format!("ping send failed: {e}")),
                     Err(_) => lost!("ping send timed out".to_string()),
                 }
@@ -365,6 +370,10 @@ mod tests {
         assert_eq!(msgs[0].conn_id, 1);
         assert!(msgs.iter().any(|r| r.conn_id == 2));
         assert!(recs.iter().any(|r| r.kind == Kind::Pong), "heartbeat reply recorded");
+        assert!(
+            recs.iter().any(|r| r.kind == Kind::Ctl && String::from_utf8_lossy(&r.payload).contains("\"ping_sent\"") && String::from_utf8_lossy(&r.payload).contains("sent_mono_ns")),
+            "each PING is logged with its send time so round trips can be measured"
+        );
 
         // Each connection logged exactly which assets it subscribed to.
         let subs: Vec<Value> = recs

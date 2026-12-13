@@ -200,3 +200,61 @@ fn viewer_reports_unknown_and_ambiguous_queries_clearly() {
     let err = viewer::render(&cap, &ambiguous, "same words", 5).unwrap_err();
     assert!(err.contains("6 markets match") && err.contains("be more specific"), "{err}");
 }
+
+// ---- the scoreboard (`markets`) and short numbers ------------------------------
+
+fn scoreboard_cap() -> (Capture, Vec<RunMeta>) {
+    let mut c = Cap::new();
+    c.subscribed(&[TOK_YES, TOK_NO]);
+    c.book(TOK_YES, &[("0.60", "100"), ("0.62", "50")], &[("0.65", "10")]);
+    c.book(TOK_NO, &[], &[("0.38", "5")]); // one side empty
+    (c.capture(), metas("Will it rain in a very long and detailed place called Springfield tomorrow afternoon?", &[(TOK_YES, "Yes"), (TOK_NO, "No")]))
+}
+
+#[test]
+fn markets_lists_every_side_numbered_in_subscribe_order_with_prices_and_state() {
+    let (cap, m) = scoreboard_cap();
+    let out = viewer::markets(&cap, &m).unwrap();
+    let yes = out.lines().find(|l| l.trim_start().starts_with("1 ")).expect(&out);
+    let no = out.lines().find(|l| l.trim_start().starts_with("2 ")).expect(&out);
+    assert!(yes.contains("Yes") && yes.contains("0.62") && yes.contains("0.65") && yes.contains("0.03") && yes.contains("ready"), "{yes}");
+    assert!(no.contains("No") && no.contains("0.38") && no.contains(" - "), "empty side shows '-': {no}");
+    assert!(yes.contains('…'), "long questions are clipped: {yes}");
+    assert!(out.contains("2 of 2 ready"), "{out}");
+    assert!(out.contains("How to read this list"), "{out}");
+}
+
+#[test]
+fn markets_marks_a_book_not_ready_after_a_disconnect() {
+    let (cap, m) = scoreboard_cap();
+    let mut text = String::new();
+    // same capture plus a disconnect at the end
+    let mut c = Cap::new();
+    c.subscribed(&[TOK_YES, TOK_NO]).book(TOK_YES, &[("0.60", "1")], &[]).book(TOK_NO, &[("0.30", "1")], &[]);
+    c.push(Kind::Ctl, r#"{"event":"disconnect"}"#);
+    text.push_str(&viewer::markets(&c.capture(), &m).unwrap());
+    let _ = cap;
+    assert!(text.matches("not ready").count() >= 2, "{text}");
+    assert!(text.contains("0 of 2 ready"), "{text}");
+}
+
+#[test]
+fn markets_needs_a_labelled_run() {
+    let (cap, _) = scoreboard_cap();
+    let err = viewer::markets(&cap, &[]).unwrap_err();
+    assert!(err.contains("no labelled run") && err.contains("--duration-secs 60"), "{err}");
+}
+
+#[test]
+fn book_accepts_the_short_number_from_the_markets_list() {
+    let (cap, m) = scoreboard_cap();
+    let one = viewer::render(&cap, &m, "1", 5).unwrap();
+    assert!(one.contains("Outcome:  Yes") && one.contains("Best bid: 0.62"), "{one}");
+    let two = viewer::render(&cap, &m, "2", 5).unwrap();
+    assert!(two.contains("Outcome:  No") && two.contains("Best ask: 0.38"), "{two}");
+    for bad in ["0", "3", "999"] {
+        let e = viewer::render(&cap, &m, bad, 5).unwrap_err();
+        assert!(e.contains("no market #") && e.contains("#1 to #2"), "{bad}: {e}");
+    }
+    assert!(viewer::render(&cap, &[], "1", 5).unwrap_err().contains("no labelled run"));
+}
